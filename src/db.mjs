@@ -145,8 +145,16 @@ export async function createDatabase({ env = process.env, path = "data/casepilot
     ? { url: env.DATABASE_URL, authToken: env.TURSO_AUTH_TOKEN }
     : { url: pathToFileURL(path).href });
 
+  // The standalone payment-followup service has a different "cases" schema.
+  // Isolate the whole workspace when both products share one Turso database.
+  // Only transform our fixed SQL identifiers. Bound values stay untouched.
+  let shared = false;
+  const workspaceSql = sql => shared ? sql.replace(
+    /\b(cases|case_events|analyses|customer_drafts|audit_events|payments|payment_workflows|recovery_requests|recovery_responses|benchmark_runs|idx_[a-z_]+)\b/gi,
+    "workspace_$1"
+  ) : sql;
   async function run(connection, sql, args = []) {
-    return connection.execute({ sql, args });
+    return connection.execute({ sql: workspaceSql(sql), args });
   }
   async function rows(connection, sql, args = []) {
     return (await run(connection, sql, args)).rows;
@@ -179,12 +187,25 @@ export async function createDatabase({ env = process.env, path = "data/casepilot
       await db.execute("PRAGMA foreign_keys = ON");
       await db.execute("PRAGMA journal_mode = WAL");
     }
-    await db.executeMultiple(schema);
+    const columns = new Set((await rows(db, "PRAGMA table_info(cases)")).map(c => c.name));
+    shared = columns.size > 0 && !columns.has("payment_reference") && !columns.has("review_status");
+    await db.executeMultiple(workspaceSql(schema));
     const existing = new Set((await rows(db, "PRAGMA table_info(payments)")).map((column) => column.name));
     for (const [name, definition] of [["beneficiary_account", "TEXT NOT NULL DEFAULT ''"], ["bank_country", "TEXT NOT NULL DEFAULT ''"], ["purpose", "TEXT NOT NULL DEFAULT ''"]]) {
-      if (!existing.has(name)) await db.execute("ALTER TABLE payments ADD COLUMN " + name + " " + definition);
+      if (!existing.has(name)) await db.execute(workspaceSql("ALTER TABLE payments ADD COLUMN " + name + " " + definition));
     }
   } catch (error) {
+    if (hosted) {
+      const message = [error?.code, error?.message, error?.cause?.message].join(" ");
+      const category = /no such column|duplicate column/i.test(message) ? "column mismatch"
+        : /no such table/i.test(message) ? "missing table"
+        : /404|not found/i.test(message) ? "endpoint not found"
+        : /blocked|suspended|archived/i.test(message) ? "service inactive"
+        : /401|403|unauthor|forbidden/i.test(message) ? "access denied"
+        : /timeout|fetch failed|connection/i.test(message) ? "connection failure"
+        : /SQLITE/i.test(message) ? "SQL execution error" : "client initialization failure";
+      console.error("Turso setup:", category);
+    }
     db.close();
     throw error;
   }
@@ -255,7 +276,7 @@ export async function createDatabase({ env = process.env, path = "data/casepilot
       const recommendation = { route: row.route, aiRoute: row.route, confidence: 0.55, rationale: row.evidence_summary,
         provider: "policy_fallback", policyFloor: row.route, hardStops: parseJson(row.hard_stops_json, []) };
       return {
-        sql: "INSERT OR IGNORE INTO payments (id,payment_reference,payer_name,payee_name,beneficiary_account,bank_country,purpose,amount,currency,rail,payment_status,route,case_id,recommendation_json,workflow_status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        sql: workspaceSql("INSERT OR IGNORE INTO payments (id,payment_reference,payer_name,payee_name,beneficiary_account,bank_country,purpose,amount,currency,rail,payment_status,route,case_id,recommendation_json,workflow_status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
         args: [row.id, row.payment_reference, row.customer_name, "Supplier / beneficiary", "", "", row.customer_enquiry,
           row.amount, row.currency, row.rail, row.payment_status, row.route, row.id, JSON.stringify(recommendation),
           row.review_status, row.created_at, row.updated_at],
