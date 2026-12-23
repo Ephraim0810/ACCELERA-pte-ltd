@@ -141,8 +141,14 @@ const paymentInsertSql = "INSERT INTO payments (id,payment_reference,payer_name,
 export async function createDatabase({ env = process.env, path = "data/casepilot.sqlite", clientFactory = createClient } = {}) {
   const hosted = Boolean(env.DATABASE_URL && env.TURSO_AUTH_TOKEN);
   if (!hosted) await mkdir(dirname(path), { recursive: true });
+  let lastStatus = 0;
   const db = clientFactory(hosted
-    ? { url: env.DATABASE_URL, authToken: env.TURSO_AUTH_TOKEN }
+    ? { url: env.DATABASE_URL.trim(), authToken: env.TURSO_AUTH_TOKEN.trim(),
+        fetch: async (input, init) => {
+          const response = await fetch(input, init);
+          lastStatus = response.status;
+          return response;
+        } }
     : { url: pathToFileURL(path).href });
 
   // The standalone payment-followup service has a different "cases" schema.
@@ -204,7 +210,9 @@ export async function createDatabase({ env = process.env, path = "data/casepilot
         : /401|403|unauthor|forbidden/i.test(message) ? "access denied"
         : /timeout|fetch failed|connection/i.test(message) ? "connection failure"
         : /SQLITE/i.test(message) ? "SQL execution error" : "client initialization failure";
-      console.error("Turso setup:", category);
+      const code = ["SQLITE_ERROR","SQLITE_UNKNOWN","SERVER_ERROR","HRANA_WEBSOCKET_ERROR","HRANA_PROTO_ERROR","HRANA_SERVER_ERROR","URL_INVALID","HTTP_ERROR"].find(c=>error?.code===c);
+      const kind = /namespace/i.test(message) ? "namespace" : /token|JWT/i.test(message) ? "authorization" : /database.*not found/i.test(message) ? "database" : /table/i.test(message) ? "table" : "unspecified";
+      console.error("Turso setup:", category, "HTTP", lastStatus, code || "other", kind);
     }
     db.close();
     throw error;
