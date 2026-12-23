@@ -339,9 +339,16 @@ export async function createCasePilotServer({ dbPath = "data/casepilot.sqlite", 
   try {
     db = await createDatabase({ path: resolve(dbPath), env: hosted ? env : {} });
     await db.seedCases(generateSyntheticCases(120));
-  } catch {
+  } catch (error) {
     if (db) await db.close();
-    throw new Error("Database initialization failed.");
+    // Classify failures without logging database URLs, credentials or row data.
+    const detail = [error?.code,error?.message,error?.cause?.code,error?.cause?.message].join(" ");
+    const reason = /401|403|unauthori|forbidden|auth_token|jwt/i.test(detail) ? "database access denied"
+      : /not found|404|410|archived|blocked|suspended/i.test(detail) ? "database unavailable"
+      : /timeout|network|fetch failed|ENOTFOUND|ECONN|socket/i.test(detail) ? "database connection failed"
+      : /sqlite|schema|column|constraint/i.test(detail) ? "database schema or write failure"
+      : "database initialization failed";
+    throw new Error("Database initialization failed.", {cause:reason});
   }
   const sessions = new Map();
   const legacyDispatch = createApiDispatcher({ db, env, analyzer, sessions });
@@ -384,8 +391,12 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       console.log("Accelera running on port " + app.server.address().port);
       console.log("Synthetic cases: " + caseCount + " | AI: " + (process.env.GROQ_API_KEY ? "Groq enabled" : "AI key required"));
     });
-  } catch {
-    console.error("Accelera startup failed. Check server configuration and database availability.");
+  } catch (error) {
+    const reason = error.message === "Database initialization failed." ? error.cause
+      : error.message === "Hosted database configuration is incomplete." ? "missing database configuration"
+      : error.message === "Hosted admin credentials must be set to nondefault values." ? "admin configuration missing or invalid"
+      : "unexpected initialization failure";
+    console.error("Accelera startup failed:", reason);
     process.exitCode = 1;
   }
 }
